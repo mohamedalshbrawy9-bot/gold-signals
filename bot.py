@@ -6,6 +6,8 @@ import requests
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 TWELVE_API_KEY = os.environ["TWELVE_API_KEY"]
 CHAT_ID = os.environ["CHAT_ID"]
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
+GEMINI_MODEL = "gemini-flash-latest"
 MANUAL = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
 SYMBOLS = {
@@ -67,7 +69,7 @@ def fetch(symbol, interval, size=400):
     if "values" not in data:
         print("Twelve Data error:", data.get("message", data))
         return None
-    rows = data["values"][:-1]  # نشيل الشمعة اللي لسه بتتكون
+    rows = data["values"][:-1]
     return {
         "time": [x["datetime"] for x in rows],
         "high": [float(x["high"]) for x in rows],
@@ -128,8 +130,43 @@ def get_signal(a):
     return side, price, sl, tp, risk
 
 
+def ai_note(name, a, s=None):
+    """رأي Gemini. لو حصل أي خطأ بيرجع نص فاضي والإشارة تتبعت عادي."""
+    if not GEMINI_API_KEY:
+        return ""
+    if s:
+        side, entry, sl, tp, risk = s
+        sig = (f"إشارة {side}: دخول {entry:.2f}، وقف {sl:.2f}، "
+               f"هدف {tp:.2f}، مخاطرة {risk:.2f}$.")
+    else:
+        sig = "مفيش إشارة دلوقتي، المطلوب تعليق عام على الوضع."
+    prompt = (
+        f"إنت محلل أسواق بتتكلم مصري. الأصل: {name}.\n"
+        f"السعر: {a['price']:.2f}\n"
+        f"اتجاه فريم 15 دقيقة: {a['trend_fast']}، اتجاه فريم الساعة: {a['trend_slow']}\n"
+        f"RSI: {a['rsi']:.0f}، ATR: {a['atr']:.2f}\n"
+        f"هيستوجرام MACD السابق: {a['hist_prev']:.3f}، الحالي: {a['hist_now']:.3f}\n"
+        f"{sig}\n\n"
+        "اكتب في سطرين بس: رأيك (موافق / متحفظ / ضد) وسبب واحد واضح، "
+        "وأهم مخاطرة. كن صريح ومتأكدش لو الأرقام مش بتدعم. "
+        "مفيش توقعات مضمونة ومفيش نصيحة مالية."
+    )
+    try:
+        r = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent",
+            headers={"x-goog-api-key": GEMINI_API_KEY},
+            json={"contents": [{"parts": [{"text": prompt}]}]},
+            timeout=40,
+        )
+        data = r.json()
+        text = data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return f"\n\n🤖 رأي الذكاء الاصطناعي:\n{text}"
+    except Exception as e:
+        print("Gemini error:", e)
+        return ""
+
+
 def is_fresh(candle_time):
-    """الشمعة لازم تكون قفلت من أقل من 14 دقيقة، علشان منبعتش نفس الإشارة مرتين."""
     opened = datetime.strptime(candle_time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
     age = datetime.now(timezone.utc) - (opened + timedelta(minutes=15))
     return timedelta(0) <= age < timedelta(minutes=14)
@@ -152,13 +189,14 @@ def main():
                 print(f"مفيش بيانات لـ {name}")
                 continue
 
-            if MANUAL:  # تشغيل يدوي = تجربة، يبعت الحالة دايماً
+            if MANUAL:
                 send(
                     f"🧪 تجربة يدوية\n📊 {name}\n"
                     f"آخر شمعة: {a['time']}\n"
                     f"السعر: {a['price']:.2f}\n"
                     f"اتجاه 15د: {a['trend_fast']} | اتجاه ساعة: {a['trend_slow']}\n"
                     f"RSI: {a['rsi']:.0f} | ATR: {a['atr']:.2f}"
+                    + ai_note(name, a)
                 )
                 continue
 
@@ -174,6 +212,7 @@ def main():
                 f"الهدف: {tp:.2f}\n"
                 f"المخاطرة: {risk:.2f}$\n"
                 f"RSI: {a['rsi']:.0f} | اتجاه الساعة: {a['trend_slow']}"
+                + ai_note(name, a, s)
             )
         except Exception as e:
             print(f"خطأ في {name}: {e}")
